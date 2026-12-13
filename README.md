@@ -1,71 +1,70 @@
-# WebMorph AI
+# WebMorph
 
-**Load any website. Click any element. Describe what you want. AI applies it.**
+**Load a website, click an element, describe the change in plain English, and watch it apply live.**
 
-WebMorph AI is a visual web editor that lets you modify any website's UI using natural language. Select elements by clicking, type instructions like *"make this button green and larger"*, and watch the AI patch your changes in real-time.
+WebMorph is a visual web editor. A headless browser fetches the page, an injected script makes every element selectable, and an LLM (Gemini, or a local Ollama model) turns your instruction into a small JSON style patch that is applied to the element in place.
 
-🎥 **[Watch the Demo Video on Loom](https://www.loom.com/share/1d670064aac8491b9cfa64da4ff12e0c)**
+**[Watch the demo on Loom](https://www.loom.com/share/1d670064aac8491b9cfa64da4ff12e0c)**
 
-![Next.js](https://img.shields.io/badge/Next.js_16-000?logo=next.js&logoColor=white) ![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white) ![Gemini](https://img.shields.io/badge/Gemini_AI-4285F4?logo=google&logoColor=white) ![Tailwind](https://img.shields.io/badge/Tailwind_CSS_4-06B6D4?logo=tailwindcss&logoColor=white)
+## Why it's interesting
 
----
+- **Patches, not HTML rewrites.** The model returns `{"style": "...", "text": "...", "attrs": {...}}` instead of a rewritten element. The frontend applies each field separately: `el.style.setProperty()` for CSS, a `TreeWalker` for text nodes, `setAttribute()` for attributes. SVG paths and nested children are never regenerated, so they cannot be corrupted by the model, and the output stays a few hundred tokens.
+- **Prompt trimming before the model sees anything.** SVG path data longer than 30 characters is replaced with `d="..."`, `data-*` attributes are dropped, class lists are cut to five classes, and the element HTML is capped at 1,500 characters. Only non-default computed styles are sent.
+- **Click resolution that matches intent.** Clicking an SVG `path` bubbles up to the `<svg>`, and then to its parent button or link if there is one. Clicking a tiny or empty element walks up to three ancestors to find a meaningful one.
+- **A sandboxed copy of the page.** Playwright renders the page (network idle plus a 1 s settle), the backend strips the site's own `<script>` and `<noscript>` tags, injects a `<base href>` so relative assets still load, and inlines `inject.js`, which tags nodes and talks to the editor over `postMessage`.
+- **Two providers, one code path.** If `GEMINI_API_KEY` is set, Gemini is called with `responseMimeType: application/json` and retried with exponential backoff (1 s, 2 s) on 429/503. Otherwise the same prompt goes to Ollama. A tolerant parser strips code fences and extracts the first JSON object if the model adds prose.
 
-## How It Works
+## Architecture
 
+```mermaid
+flowchart LR
+    subgraph FE["Frontend: Next.js :3000"]
+        UI["Editor page<br/>Inspector, Prompt, History"] <-->|postMessage| IF["iframe (srcDoc)<br/>inject.js"]
+        UI --- ST[(Zustand store<br/>selection + history)]
+    end
+    subgraph BE["Backend: FastAPI :8000"]
+        AN["POST /analyze"] --> PW["Playwright<br/>Chromium, headless"]
+        MO["POST /modify"] --> LLM{"GEMINI_API_KEY set?"}
+        LLM -->|yes| GM["Gemini REST API"]
+        LLM -->|no| OL["Ollama /api/chat"]
+    end
+    UI -->|"/api/backend/analyze (Next.js rewrite)"| AN
+    UI -->|"direct call to :8000/modify"| MO
+    PW -->|"HTML with scripts stripped,<br/>base href + inject.js"| UI
+    MO -->|"JSON patch"| UI
 ```
-1. Paste a URL          →  Playwright fetches the page HTML
-2. Click any element    →  inject.js captures element metadata
-3. Type an instruction  →  Gemini generates a JSON style patch
-4. See it live          →  Patch applied surgically to the DOM
-```
 
-### Architecture
-
-```
-Frontend (Next.js :3000)  ──REST──▶  Backend (FastAPI :8000)
-       │                                  │
-       │ iframe + postMessage              ├── Playwright (page fetching)
-       │ Zustand (state mgmt)             ├── Gemini AI (style patching)
-       │ Overlay (visual selection)        └── Ollama (local fallback)
-```
-
----
+Flow: paste a URL, the backend returns prepared HTML, the editor renders it in an iframe, you click an element, `inject.js` sends its metadata (outer HTML, key computed styles, box model, accessibility info, parent context), you type an instruction, `/modify` returns a patch, and the editor posts it back into the iframe.
 
 ## Features
 
-- **Visual element selection** — Hover to highlight, click to inspect any DOM element
-- **Multi-select** — `Shift+Click` to batch-select multiple elements
-- **AI-powered modifications** — Describe changes in plain English, AI generates CSS patches
-- **Smart element bubbling** — Clicking SVG paths or icons auto-selects the parent button/link
-- **Style-patch architecture** — LLM outputs JSON patches (`{style, text, attrs}`) instead of full HTML, so complex elements like SVGs and nested buttons work reliably
-- **Dual LLM support** — Google Gemini (cloud, fast) with Ollama (local) as fallback
-- **Undo / Redo / Regenerate** — Full edit history with `Ctrl+Z` / `Ctrl+Y`
-- **Inspector panel** — Box model, accessibility info, computed styles, raw HTML
-- **Auto-retry** — Handles Gemini 429/503 errors with exponential backoff
+- Hover highlighting and click-to-select, with an inspector showing box model, accessibility info, computed styles and raw HTML
+- `Shift+Click` to add elements to a selection set (instructions currently apply to the most recently selected element)
+- Undo, redo (`Ctrl+Z` / `Ctrl+Y`) and regenerate the last instruction
+- "Copy Diff" exports the change log to the clipboard
+- Built-in demo page at `http://localhost:3000/demo.html` for testing without loading external sites
 
----
-
-## Quick Start
+## Quickstart
 
 ### Prerequisites
 
-- **Node.js** ≥ 18
-- **Python** ≥ 3.10
-- **Gemini API Key** — Get one at [aistudio.google.com](https://aistudio.google.com/apikey)
+- Node.js 18+
+- Python 3.10+
+- A Gemini API key from [aistudio.google.com](https://aistudio.google.com/apikey), or [Ollama](https://ollama.com/) for fully local use
 
 ### 1. Backend
 
+The backend reads configuration from environment variables only (it does not load a `.env` file), so export them in the shell that runs uvicorn.
+
 ```bash
 cd backend
-
-# Set your Gemini API key
 export GEMINI_API_KEY="your-key-here"
-export GEMINI_MODEL="gemini-2.0-flash"    # or any Gemini model
+export GEMINI_MODEL="gemini-2.0-flash"    # optional
 
-# Using uv (recommended)
+# with uv
 uv run --with-requirements requirements.txt uvicorn main:app --reload --port 8000
 
-# Or using pip
+# or with pip
 pip install -r requirements.txt
 playwright install chromium
 uvicorn main:app --reload --port 8000
@@ -80,12 +79,14 @@ $env:GEMINI_API_KEY="your-key-here"
 $env:GEMINI_MODEL="gemini-2.0-flash"
 uv run --with-requirements requirements.txt uvicorn main:app --reload --port 8000
 ```
+
+On Windows the backend forces the Proactor event loop and runs Playwright's sync API in a thread pool, which avoids the `NotImplementedError` Playwright otherwise hits under `uvicorn --reload`.
 </details>
 
 <details>
-<summary><strong>Using Ollama instead (no API key needed)</strong></summary>
+<summary><strong>Local only, with Ollama</strong></summary>
 
-If you don't set `GEMINI_API_KEY`, the app automatically falls back to a local Ollama model:
+If `GEMINI_API_KEY` is not set, every request goes to Ollama:
 
 ```bash
 ollama pull qwen2.5:7b
@@ -95,6 +96,8 @@ uv run --with-requirements requirements.txt uvicorn main:app --reload --port 800
 ```
 </details>
 
+If you use the `uv run` path, Playwright's browser binaries still need to be installed once (`uv run --with playwright playwright install chromium`).
+
 ### 2. Frontend
 
 ```bash
@@ -103,114 +106,56 @@ npm install
 npm run dev
 ```
 
-### 3. Open
+Open [http://localhost:3000](http://localhost:3000). The backend's CORS policy allows only `http://localhost:3000`.
 
-Navigate to **[http://localhost:3000](http://localhost:3000)**
+### Environment variables
 
----
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `GEMINI_API_KEY` | unset | Enables Gemini. When unset, Ollama is used |
+| `GEMINI_MODEL` | `gemini-2.0-flash` | Gemini model name |
+| `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama endpoint |
+| `OLLAMA_MODEL` | `qwen2.5:7b` | Ollama model |
 
-## Usage
-
-1. **Paste a URL** and click "Open in Editor"
-2. **Hover** over elements — they highlight with a dashed border
-3. **Click** an element to select it — the Inspector shows its metadata
-4. **Type an instruction** (e.g. *"Make this button red with rounded corners"*)
-5. **Apply** — the AI generates a style patch and applies it live
-6. **Undo / Redo** with `Ctrl+Z` / `Ctrl+Y` or the bottom toolbar
-
-### Demo Page
-
-A built-in demo page is available at `http://localhost:3000/demo.html` for testing without loading external sites.
-
----
-
-## Environment Variables
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `GEMINI_API_KEY` | — | Google Gemini API key (enables cloud AI) |
-| `GEMINI_MODEL` | `gemini-2.0-flash` | Gemini model to use |
-| `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama API endpoint (local fallback) |
-| `OLLAMA_MODEL` | `qwen2.5:7b` | Ollama model to use |
-
----
-
-## Project Structure
+## Project structure
 
 ```
+webmorph/
 ├── backend/
-│   ├── main.py                 # FastAPI app, routes, WebSocket
-│   ├── requirements.txt
+│   ├── main.py               # FastAPI: /health, /analyze, /modify, /ws
 │   ├── services/
-│   │   ├── browser.py          # Playwright page fetching + HTML prep
-│   │   └── llm.py              # LLM service (Gemini/Ollama, style-patch)
-│   └── models/
-│       └── schemas.py          # Pydantic request/response models
-│
-├── frontend/
-│   ├── src/
-│   │   ├── app/
-│   │   │   ├── page.js         # Landing page — URL input
-│   │   │   ├── globals.css     # Design tokens, animations
-│   │   │   └── editor/
-│   │   │       └── page.js     # Editor workspace
-│   │   ├── components/
-│   │   │   ├── Toolbar.jsx         # Top nav bar
-│   │   │   ├── WebsiteRenderer.jsx # iframe renderer
-│   │   │   ├── OverlayLayer.jsx    # Hover/selection overlays
-│   │   │   ├── InspectorPanel.jsx  # Element metadata panel
-│   │   │   ├── PromptEditor.jsx    # AI instruction input
-│   │   │   └── HistoryControls.jsx # Undo/Redo/Regenerate
-│   │   ├── store/
-│   │   │   └── useEditorStore.js   # Zustand state management
-│   │   └── lib/
-│   │       └── api.js              # Backend API client
-│   └── public/
-│       ├── inject.js           # DOM engine (injected into iframe)
-│       └── demo.html           # Built-in demo page
-│
-├── .gitignore
-└── README.md
+│   │   ├── browser.py        # Playwright fetch + HTML preparation
+│   │   └── llm.py            # prompt, Gemini/Ollama calls, patch parsing
+│   ├── models/schemas.py     # request/response models
+│   └── requirements.txt
+└── frontend/
+    ├── public/
+    │   ├── inject.js         # in-iframe engine: ids, selection, metadata, patch apply
+    │   └── demo.html
+    └── src/
+        ├── app/              # landing page and /editor workspace
+        ├── components/       # Toolbar, WebsiteRenderer, OverlayLayer, InspectorPanel,
+        │                     # PromptEditor, HistoryControls
+        ├── store/useEditorStore.js
+        └── lib/api.js        # REST client (ws.js exists but is not wired in yet)
 ```
 
----
+## Limitations
 
-## Tech Stack
+- **Edits are not persisted.** Changes live in the iframe copy only; there is no save or export of the modified page yet. "Copy Diff" exports a text change log.
+- **Scripts are removed.** The editor shows a static snapshot, so pages that build their UI entirely in client-side JavaScript after load may render incompletely. Pages that block headless Chromium will fail to load.
+- **Undo restores a snapshot.** Undo swaps the element back to the outer HTML captured at selection time. Because SVG path data is shortened in that snapshot, undoing a change on an element that contains a complex SVG can blank the icon.
+- **Multi-select is visual only.** A batch instruction across several selected elements is not implemented yet.
+- **Single-user, local tool.** The backend fetches any URL it is given, and the Gemini key is passed as a query parameter by the REST call. Do not expose the backend publicly as-is.
+
+## Tech stack
 
 | Layer | Technology |
-|-------|-----------|
+|-------|------------|
 | Frontend | Next.js 16, React 19, Zustand, Tailwind CSS 4 |
-| Backend | FastAPI, Playwright, httpx |
-| AI | Google Gemini (cloud) / Ollama (local fallback) |
-| Communication | REST API + WebSocket + postMessage (iframe) |
-
----
-
-## How the Style-Patch Architecture Works
-
-Traditional approach (fragile):
-```
-Click element → send full HTML to LLM → LLM outputs full modified HTML → replace DOM
-```
-*Problem: LLM can't accurately reproduce complex SVGs, nested buttons, or 2000+ char HTML*
-
-**WebMorph approach (robust):**
-```
-Click element → send simplified HTML to LLM → LLM outputs JSON patch → apply surgically
-```
-
-The LLM returns a small JSON patch:
-```json
-{
-  "style": "background-color: #22c55e; color: white; border-radius: 12px;",
-  "text": "New Button Text",
-  "attrs": { "width": "48", "height": "48" }
-}
-```
-
-The frontend applies each field independently — `el.style.setProperty()` for styles, `TreeWalker` for text, `setAttribute()` for attributes. The original DOM structure (SVG paths, nested elements) is never touched.
-
----
+| Backend | FastAPI, Playwright (Chromium), HTTPX, Pydantic |
+| AI | Google Gemini (REST) or Ollama (local) |
+| Messaging | REST, `postMessage` between editor and iframe |
 
 ## License
 
